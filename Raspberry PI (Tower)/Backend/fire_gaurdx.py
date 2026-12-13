@@ -1,304 +1,1 @@
-#!/usr/bin/env python3
-import json, time, logging, cv2, numpy as np, torch, smtplib, threading, os
-from datetime import datetime, timezone
-from threading import Lock
-from email.mime.text import MIMEText
-from email.mime.multipart import MIMEMultipart
-from flask import Flask, Response, render_template, jsonify, request, send_from_directory
-from flask_cors import CORS
-from gpiozero import LED
-from gpiozero.pins.lgpio import LGPIOFactory
-
-try:
-    from ultralytics import YOLO
-    ULTRALYTICS_AVAILABLE = True
-except Exception:
-    ULTRALYTICS_AVAILABLE = False
-
-# ===================== CONFIGURATION =====================
-MODEL_PATH = "best.pt"
-CAMERA_INDEX = 0
-TARGET_CLASSES = {"fire", "smoke", "light_smoke"}
-CONFIDENCE_THRESHOLD = 0.35
-ESP_SIGNAL_PIN = 17
-
-FIRE_DEBOUNCE_FRAMES = 3  
-SIGNAL_COOLDOWN_SEC = 5.0 
-FRAME_WIDTH, FRAME_HEIGHT = 1280, 720
-MJPEG_BOUNDARY = "frame"
-FLIP_CAMERA = True 
-
-EMAIL_SENDER = "robosapiensai1@gmail.com"
-EMAIL_PASSWORD = "ormn ugdd uwlf vgmo"
-EMAIL_RECEIVER = "atrayudethe@gmail.com"
-SMTP_SERVER = "smtp.gmail.com"
-SMTP_PORT = 587
-EMAIL_COOLDOWN_SEC = 300 
-
-# ===================== INITIALIZATION =====================
-logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
-logger = logging.getLogger("fire_ranger")
-
-frontend_dir = "frontend"
-app = Flask(__name__, template_folder=frontend_dir, static_folder=frontend_dir, static_url_path='')
-CORS(app)
-
-# Initialize physical Raspberry Pi GPIO
-factory = LGPIOFactory()
-signal = LED(ESP_SIGNAL_PIN, pin_factory=factory)
-signal.off()
-
-_signal_lock = Lock()
-_last_detection_time = 0.0
-_signal_forced = False
-_last_email_time = 0.0
-latest_report = {}
-master_report = {}
-reports_history = []
-master_history = []
-
-# ===================== CORE LOGIC =====================
-@app.before_request
-def _capture_incoming_reports():
-    try:
-        if request.method == "POST":
-            path = request.path or ""
-            if path.rstrip("/") == "/report" or path.rstrip("/") == "/master":
-                data = request.get_json(silent=True)
-                if data is not None:
-                    entry = {
-                        "ts": datetime.now(timezone.utc).astimezone().isoformat(timespec='seconds'),
-                        "path": path.rstrip("/"),
-                        "data": data
-                    }
-                    if path.rstrip("/") == "/report":
-                        reports_history.append(entry)
-                        global latest_report
-                        latest_report = data
-                    else:
-                        master_history.append(entry)
-                        global master_report
-                        master_report = data
-    except Exception:
-        logger.exception("Error capturing incoming report")
-
-def send_email_alert(label, conf):
-    global _last_email_time
-    now = time.time()
-    if now - _last_email_time < EMAIL_COOLDOWN_SEC: return
-    _last_email_time = now
-    def _send():
-        try:
-            msg = MIMEMultipart()
-            msg['From'] = EMAIL_SENDER
-            msg['To'] = EMAIL_RECEIVER
-            msg['Subject'] = f"URGENT: {label.upper()} Detected by FireGuardX!"
-            body = f"System Alert!\n\nDetected: {label}\nConfidence: {conf:.2f}\nTime: {now_iso()}\n\nPlease check the live dashboard immediately."
-            msg.attach(MIMEText(body, 'plain'))
-            server = smtplib.SMTP(SMTP_SERVER, SMTP_PORT)
-            server.starttls()
-            server.login(EMAIL_SENDER, EMAIL_PASSWORD)
-            server.send_message(msg)
-            server.quit()
-            logger.info("✅ Email Alert Sent Successfully!")
-        except Exception as e:
-            logger.error(f"Failed to send email: {e}")
-    threading.Thread(target=_send, daemon=True).start()
-
-def load_model(path):
-    if ULTRALYTICS_AVAILABLE: return YOLO(path)
-    else: return torch.hub.load('ultralytics/yolov8', 'custom', path=path)
-
-print("🧠 Loading YOLO AI Model...")
-model = load_model(MODEL_PATH)
-print("✅ Model Loaded!")
-
-camera = cv2.VideoCapture(CAMERA_INDEX)
-camera.set(cv2.CAP_PROP_FRAME_WIDTH, FRAME_WIDTH)
-camera.set(cv2.CAP_PROP_FRAME_HEIGHT, FRAME_HEIGHT)
-time.sleep(0.5)
-
-def now_iso(): return datetime.now(timezone.utc).astimezone().isoformat(timespec='seconds')
-
-def set_signal_high():
-    global _last_detection_time
-    with _signal_lock:
-        if not _signal_forced:
-            signal.on()
-            _last_detection_time = time.time()
-
-def set_signal_low():
-    with _signal_lock:
-        if not _signal_forced: signal.off()
-
-def maybe_clear_signal_by_cooldown():
-    global _last_detection_time
-    with _signal_lock:
-        if signal.is_lit and not _signal_forced:
-            if time.time() - _last_detection_time >= SIGNAL_COOLDOWN_SEC:
-                signal.off()
-
-def parse_results(results):
-    detections = []
-    try:
-        r = results[0] if isinstance(results, (list, tuple)) else results
-        if hasattr(r, "boxes"):
-            boxes = r.boxes
-            if boxes is None: return detections
-            xyxy = boxes.xyxy.cpu().numpy()
-            confs = boxes.conf.cpu().numpy()
-            cls_ids = boxes.cls.cpu().numpy().astype(int)
-            names = getattr(model, "names", {}) or {}
-            for (x1, y1, x2, y2), conf, cid in zip(xyxy, confs, cls_ids):
-                label = names.get(int(cid), str(int(cid)))
-                detections.append((label, float(conf), int(x1), int(y1), int(x2), int(y2)))
-            return detections
-    except Exception: pass
-    return detections
-
-def get_pi_temperature():
-    try:
-        with open("/sys/class/thermal/thermal_zone0/temp", "r") as f:
-            return round(int(f.read().strip()) / 1000.0, 1)
-    except Exception: return None
-
-def generate_frames():
-    global _last_detection_time
-    consecutive_fire_frames = 0  
-        
-    while True:
-        ok, frame = camera.read()
-        if not ok: time.sleep(0.1); continue
-                
-        if FLIP_CAMERA: frame = cv2.flip(frame, -1) 
-                
-        try: results = model(frame)
-        except Exception: continue
-                
-        detections = parse_results(results)
-        fire_in_current_frame = False
-                
-        for label, conf, x1, y1, x2, y2 in detections:
-            if conf < CONFIDENCE_THRESHOLD: continue
-            color = (0, 0, 255) if label in TARGET_CLASSES else (0, 255, 0)
-            cv2.rectangle(frame, (x1, y1), (x2, y2), color, 2)
-            cv2.putText(frame, f"{label} {conf:.2f}", (x1 + 3, y1 - 4), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1)
-                        
-            if label in TARGET_CLASSES: 
-                fire_in_current_frame = True
-                send_email_alert(label, conf) 
-                         
-        if fire_in_current_frame:
-            consecutive_fire_frames += 1
-            if consecutive_fire_frames >= FIRE_DEBOUNCE_FRAMES:
-                set_signal_high()
-        else:
-            consecutive_fire_frames = 0
-            maybe_clear_signal_by_cooldown()
-                
-        ret, buf = cv2.imencode('.jpg', frame, [int(cv2.IMWRITE_JPEG_QUALITY), 80])
-        if not ret: continue
-        yield (b'--' + MJPEG_BOUNDARY.encode() + b'\r\nContent-Type:image/jpeg\r\n\r\n' + buf.tobytes() + b'\r\n')
-
-# ===================== FRONTEND ROUTES =====================
-@app.route("/")
-@app.route("/dashboard.html")
-def index(): return render_template("dashboard.html")
-
-@app.route("/reports.html")
-def reports_page(): return render_template("reports.html")
-
-@app.route("/alerts.html")
-def alerts_page(): return render_template("alerts.html")
-
-@app.route("/about.html")
-def about_page(): return render_template("about.html")
-
-@app.route("/css/<path:filename>")
-def serve_css(filename):
-    return send_from_directory(os.path.join(frontend_dir, "css"), filename)
-
-@app.route("/js/<path:filename>")
-def serve_js(filename):
-    return send_from_directory(os.path.join(frontend_dir, "js"), filename)
-
-# ===================== API ROUTES =====================
-@app.route("/video")
-def video_feed():
-    return Response(generate_frames(), mimetype=f"multipart/x-mixed-replace; boundary={MJPEG_BOUNDARY}")
-
-@app.route("/status", strict_slashes=False)
-def status():
-    with _signal_lock:
-        return jsonify({
-            "signal_high": bool(signal.is_lit),
-            "pi_temperature_c": get_pi_temperature()
-        })
-
-@app.route("/report", methods=["POST", "GET"], strict_slashes=False)
-def handle_report():
-    if request.method == "POST": return jsonify({"status": "ok"})
-    return jsonify(latest_report)
-
-@app.route("/master", methods=["POST", "GET"], strict_slashes=False)
-def handle_master():
-    if request.method == "POST": return jsonify({"status": "ok"})
-    return jsonify(master_report)
-
-@app.route("/bulk_report", methods=["POST"], strict_slashes=False)
-def handle_bulk_report():
-    raw_data = request.get_data(as_text=True)
-    lines = raw_data.strip().split('\n')
-    added_count = 0
-    for line in lines:
-        if not line.strip(): continue
-        try:
-            payload = json.loads(line)
-            entry = {
-                "ts": datetime.now(timezone.utc).astimezone().isoformat(timespec='seconds'),
-                "path": "/report",
-                "data": payload
-            }
-            reports_history.append(entry)
-            added_count += 1
-        except Exception as e: logger.error(f"Failed to parse line: {e}")
-                
-    logger.info(f"📥 Received {added_count} offline reports from LittleFS!")
-    return jsonify({"status": "bulk_processed", "count": added_count}), 200
-
-@app.route("/report/history", methods=["GET"], strict_slashes=False)
-def get_report_history(): return jsonify(reports_history)
-
-@app.route("/master/history", methods=["GET"], strict_slashes=False)
-def get_master_history(): return jsonify(master_history)
-
-@app.route("/override/<action>", methods=["POST"], strict_slashes=False)
-def override_signal(action):
-    global _signal_forced
-    with _signal_lock:
-        if action == "on":
-            _signal_forced = True; signal.on()
-        elif action == "off":
-            _signal_forced = False; signal.off()
-    return jsonify({"status": f"forced_{action}"})
-
-@app.route("/move/<direction>", methods=["POST"], strict_slashes=False)
-def handle_movement(direction):
-    valid_directions = ["forward", "backward", "left", "right", "stop"]
-    if direction in valid_directions:
-        logger.info(f"🕹️ Manual Command Logged for Future Hardware: Robot moving {direction.upper()}")
-        return jsonify({"status": "success", "direction": direction}), 200
-    return jsonify({"status": "error", "message": "Invalid direction"}), 400
-
-def cleanup():
-    try: camera.release()
-    except: pass
-
-if __name__ == "__main__":
-    try:
-        print("\n=======================================================")
-        print("🔥 FIREGUARDX PI SERVER ONLINE 🔥")
-        print("💻 ALL SYSTEMS GO. OPEN YOUR BROWSER TO PORT 5000!")
-        print("=======================================================\n")
-        app.run(host="0.0.0.0", port=5000, threaded=True)
-    finally: cleanup()
+#!/usr/bin/env python3import json, time, logging, cv2, numpy as np, torch, smtplib, threading, os, requests, serialfrom datetime import datetime, timezonefrom threading import Lockfrom email.mime.text import MIMETextfrom email.mime.multipart import MIMEMultipartfrom flask import Flask, Response, render_template, jsonify, request, send_from_directoryfrom flask_cors import CORSfrom gpiozero import LEDfrom gpiozero.pins.lgpio import LGPIOFactorytry:    from ultralytics import YOLO    ULTRALYTICS_AVAILABLE = Trueexcept Exception:    ULTRALYTICS_AVAILABLE = False# ===================== CONFIGURATION =====================MODEL_PATH = "best.pt"CAMERA_INDEX = 0TARGET_CLASSES = {"fire", "smoke", "light_smoke"}CONFIDENCE_THRESHOLD = 0.25ESP_SIGNAL_PIN = 17FIRE_DEBOUNCE_FRAMES = 3  SIGNAL_COOLDOWN_SEC = 5.0 FRAME_WIDTH, FRAME_HEIGHT = 1280, 720MJPEG_BOUNDARY = "frame"FLIP_CAMERA = True EMAIL_SENDER = "robosapiensai1@gmail.com"EMAIL_PASSWORD = "qrag rgfd vtmi zury"EMAIL_RECEIVER = "atrayudethe@gmail.com"SMTP_SERVER = "smtp.gmail.com"SMTP_PORT = 587EMAIL_COOLDOWN_SEC = 300 SLAVE_ROBOT_IP = "10.59.177.228"DISPATCH_COOLDOWN_SEC = 10.0# ===================== INITIALIZATION =====================logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")logger = logging.getLogger("fire_ranger")BASE_DIR = os.path.dirname(os.path.abspath(__file__))frontend_dir = os.path.join(BASE_DIR, "frontend")app = Flask(__name__, template_folder=frontend_dir, static_folder=frontend_dir, static_url_path='')CORS(app)try:    factory = LGPIOFactory()    signal = LED(ESP_SIGNAL_PIN, pin_factory=factory)    signal.off()except Exception as e:    logger.warning(f"⚠️ GPIO init skipped: {e}")    signal = None_signal_lock = Lock()_email_lock = Lock()_last_detection_time = 0.0_signal_forced = False_last_email_time = 0.0_email_sending = Falselast_dispatch_time = 0.0latest_report = {    "flame": "--",    "gas": "--",    "distance": "--",    "status": "Standby"}master_report = {    "heading": 0.0,    "direction": "N",    "servoAngle": 0,    "status": "Patrolling"}reports_history = []master_history = []def now_iso():    return datetime.now(timezone.utc).astimezone().isoformat(timespec='seconds')# ===================== HELPER: ROBUST JSON PARSER =====================def extract_request_data():    """Forces JSON parsing so Slave ESP32 telemetry is always read."""    data = request.get_json(force=True, silent=True)    if isinstance(data, dict) and data:        return data    raw = request.get_data(as_text=True).strip()    if raw:        try:            parsed = json.loads(raw)            if isinstance(parsed, dict):                return parsed        except Exception:            pass    if request.form: return request.form.to_dict()    if request.args: return request.args.to_dict()    return Nonedef update_slave_telemetry(data, source_path="/report"):    global latest_report    if not isinstance(data, dict) or not data: return    normalized = dict(data)    if "ir_flame" in data and "flame" not in normalized: normalized["flame"] = data["ir_flame"]    if "mq" in data and "gas" not in normalized: normalized["gas"] = data["mq"]    if "dist" in data and "distance" not in normalized: normalized["distance"] = data["dist"]    latest_report.update(normalized)    reports_history.append({"ts": now_iso(), "path": source_path, "data": dict(latest_report)})    logger.info(f"📥 Slave Telemetry Updated: {normalized}")# ===================== BACKGROUND THREADS =====================class CameraStream:    def __init__(self, src=0):        self.stream = cv2.VideoCapture(src)        self.stream.set(cv2.CAP_PROP_FRAME_WIDTH, FRAME_WIDTH)        self.stream.set(cv2.CAP_PROP_FRAME_HEIGHT, FRAME_HEIGHT)        self.grabbed, self.frame = self.stream.read()        self.stopped = False    def start(self):        threading.Thread(target=self.update, daemon=True).start()        return self    def update(self):        while not self.stopped:            self.grabbed, self.frame = self.stream.read()            time.sleep(0.01)         self.stream.release()    def read(self):        return self.frame    def stop(self):        self.stopped = Truedef usb_telemetry_worker():    global master_report    possible_ports = ['/dev/ttyUSB0', '/dev/ttyACM0', '/dev/ttyUSB1']    ser = None    while True:        if ser is None or not ser.is_open:            for port in possible_ports:                try:                    ser = serial.Serial(port, 115200, timeout=1)                    break                except Exception:                    ser = None            if ser is None:                time.sleep(2)                continue        try:            if ser.in_waiting > 0:                line = ser.readline().decode('utf-8', errors='ignore').strip()                if line.startswith("{") and line.endswith("}"):                    data = json.loads(line)                    if isinstance(master_report, dict): master_report.update(data)                    else: master_report = data        except Exception:            try: ser.close()            except: pass            ser = None            time.sleep(1)        time.sleep(0.02)threading.Thread(target=usb_telemetry_worker, daemon=True).start()# ===================== CORE LOGIC =====================@app.before_requestdef _capture_incoming_reports():    global master_report    try:        if request.method in ["POST", "PUT"]:            path = (request.path or "").rstrip("/")            if path in ["/report", "/master"]:                data = extract_request_data()                if data is not None:                    if path == "/master":                        if isinstance(master_report, dict): master_report.update(data)                        else: master_report = data                    else:                        update_slave_telemetry(data, source_path="/report")    except Exception: passdef send_email_alert(label, conf):    global _last_email_time, _email_sending    now = time.time()    with _email_lock:        if _email_sending or (now - _last_email_time < EMAIL_COOLDOWN_SEC): return        _email_sending = True    def _send():        global _last_email_time, _email_sending        try:            clean_password = EMAIL_PASSWORD.replace(" ", "").strip()            heading = master_report.get("heading", 0.0) if isinstance(master_report, dict) else 0.0            msg = MIMEMultipart()            msg['From'] = EMAIL_SENDER            msg['To'] = EMAIL_RECEIVER            msg['Subject'] = f"🚨 URGENT: {label.upper()} Detected by FireGuardX!"            body = (f"FireGuardX System Alert!\n\nDetected Event: {label}\nConfidence: {conf:.2f}\n"                    f"Tower Heading: {heading}°\nSlave Telemetry: Flame={latest_report.get('flame')}, Gas={latest_report.get('gas')}, Dist={latest_report.get('distance')}\n"                    f"Time: {now_iso()}\n\nPlease check the live dashboard immediately.")            msg.attach(MIMEText(body, 'plain'))            sent = False            try:                with smtplib.SMTP_SSL(SMTP_SERVER, 465, timeout=10) as server:                    server.login(EMAIL_SENDER, clean_password)                    server.send_message(msg)                    sent = True            except Exception: pass                        if not sent:                with smtplib.SMTP(SMTP_SERVER, SMTP_PORT, timeout=10) as server:                    server.ehlo()                    server.starttls()                    server.ehlo()                    server.login(EMAIL_SENDER, clean_password)                    server.send_message(msg)                    sent = True            if sent:                _last_email_time = time.time()                logger.info(f"✅ Email Alert Sent Successfully to {EMAIL_RECEIVER}!")        except Exception as e: logger.error(f"❌ Failed to send email alert: {e}")        finally:            with _email_lock: _email_sending = False    threading.Thread(target=_send, daemon=True).start()def dispatch_slave_robot(target_heading):    global last_dispatch_time    now = time.time()    if now - last_dispatch_time > DISPATCH_COOLDOWN_SEC:        last_dispatch_time = now        def _dispatch():            try:                url = f"http://{SLAVE_ROBOT_IP}/dispatch?cmd=FIRE&heading={target_heading}"                requests.get(url, timeout=2.0)                logger.info(f"🚒 DISPATCHED SLAVE TO HEADING: {target_heading}°")            except Exception: pass        threading.Thread(target=_dispatch, daemon=True).start()def load_model(path):    if ULTRALYTICS_AVAILABLE: return YOLO(path)    return torch.hub.load('ultralytics/yolov8', 'custom', path=path)print("🧠 Loading YOLO AI Model...")model = load_model(MODEL_PATH)print("✅ Model Loaded!")camera = CameraStream(CAMERA_INDEX).start()time.sleep(0.5)def set_signal_high():    global _last_detection_time    with _signal_lock:        if not _signal_forced:            if signal: signal.on()            _last_detection_time = time.time()def set_signal_low():    with _signal_lock:        if not _signal_forced and signal: signal.off()def maybe_clear_signal_by_cooldown():    global _last_detection_time    with _signal_lock:        if signal and signal.is_lit and not _signal_forced:            if time.time() - _last_detection_time >= SIGNAL_COOLDOWN_SEC:                signal.off()def get_pi_temperature():    try:        with open("/sys/class/thermal/thermal_zone0/temp", "r") as f:            return round(int(f.read().strip()) / 1000.0, 1)    except Exception: return Nonedef generate_frames():    global _last_detection_time    consecutive_fire_frames = 0      prev_frame_time = 0            while True:        frame = camera.read()        if frame is None:             time.sleep(0.05)            continue                        if FLIP_CAMERA: frame = cv2.flip(frame, -1)                         try: results = model(frame, imgsz=320, verbose=False)        except Exception: continue                        fire_in_current_frame = False        top_fire_label = "fire"        top_fire_conf = 0.0                try:            r = results[0] if isinstance(results, (list, tuple)) else results            if hasattr(r, "boxes") and r.boxes is not None:                xyxy = r.boxes.xyxy.cpu().numpy()                confs = r.boxes.conf.cpu().numpy()                cls_ids = r.boxes.cls.cpu().numpy().astype(int)                names = getattr(model, "names", {}) or {}                                for (x1, y1, x2, y2), conf, cid in zip(xyxy, confs, cls_ids):                    if conf < CONFIDENCE_THRESHOLD: continue                    label = str(names.get(int(cid), str(int(cid))))                                        # EXACT FIX FOR CASE SENSITIVITY                    is_target = label.lower().strip() in TARGET_CLASSES                    color = (0, 0, 255) if is_target else (0, 255, 0)                    cv2.rectangle(frame, (int(x1), int(y1)), (int(x2), int(y2)), color, 2)                    cv2.putText(frame, f"{label} {conf:.2f}", (int(x1) + 3, max(int(y1) - 6, 15)), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1)                                                    if is_target:                         fire_in_current_frame = True                        if conf > top_fire_conf:                            top_fire_label = label                            top_fire_conf = conf        except Exception: pass                                 if fire_in_current_frame:            consecutive_fire_frames += 1            if consecutive_fire_frames >= FIRE_DEBOUNCE_FRAMES:                set_signal_high()                heading = master_report.get("heading", 0.0) if isinstance(master_report, dict) else 0.0                dispatch_slave_robot(heading)                send_email_alert(top_fire_label, top_fire_conf)        else:            consecutive_fire_frames = 0            maybe_clear_signal_by_cooldown()                    new_frame_time = time.time()        fps = 1 / (new_frame_time - prev_frame_time) if prev_frame_time > 0 else 0        prev_frame_time = new_frame_time                temp_c = get_pi_temperature()        temp_text = f"CPU Temp: {temp_c} C" if temp_c is not None else "CPU Temp: -- C"                cv2.rectangle(frame, (5, 5), (220, 70), (0, 0, 0), -1)        cv2.putText(frame, f"FPS: {int(fps)}", (15, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 0), 2)        cv2.putText(frame, temp_text, (15, 60), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 255), 2)        ret, buf = cv2.imencode('.jpg', frame, [int(cv2.IMWRITE_JPEG_QUALITY), 80])        if not ret: continue        yield (b'--' + MJPEG_BOUNDARY.encode() + b'\r\nContent-Type: image/jpeg\r\n\r\n' + buf.tobytes() + b'\r\n')# ===================== FRONTEND ROUTES =====================@app.route("/")@app.route("/dashboard.html")def index(): return render_template("dashboard.html")@app.route("/reports.html")def reports_page(): return render_template("reports.html")@app.route("/alerts.html")def alerts_page(): return render_template("alerts.html")@app.route("/about.html")def about_page(): return render_template("about.html")@app.route("/css/<path:filename>")def serve_css(filename): return send_from_directory(os.path.join(frontend_dir, "css"), filename)@app.route("/js/<path:filename>")def serve_js(filename): return send_from_directory(os.path.join(frontend_dir, "js"), filename)# ===================== API ROUTES =====================@app.route("/video")def video_feed(): return Response(generate_frames(), mimetype=f"multipart/x-mixed-replace; boundary={MJPEG_BOUNDARY}")@app.route("/status", strict_slashes=False)def status():    with _signal_lock:        return jsonify({"signal_high": bool(signal.is_lit) if signal else _signal_forced, "pi_temperature_c": get_pi_temperature()})@app.route("/report", methods=["POST", "GET"], strict_slashes=False)def handle_report():    if request.method == "POST": return jsonify({"status": "ok", "latest": latest_report}), 200    if request.args: update_slave_telemetry(request.args.to_dict(), source_path="/report")    return jsonify(latest_report)@app.route("/master", methods=["POST", "GET"], strict_slashes=False)def handle_master():    if request.method == "POST": return jsonify({"status": "ok"}), 200    return jsonify(master_report)@app.route("/bulk_report", methods=["POST"], strict_slashes=False)def handle_bulk_report():    raw_data = request.get_data(as_text=True)    lines = raw_data.strip().split('\n')    added_count = 0    for line in lines:        if not line.strip(): continue        try:            update_slave_telemetry(json.loads(line), source_path="/report")            added_count += 1        except Exception: pass    logger.info(f"📥 Received {added_count} offline reports from LittleFS!")    return jsonify({"status": "bulk_processed", "count": added_count}), 200@app.route("/report/history", methods=["GET"], strict_slashes=False)def get_report_history(): return jsonify(reports_history)@app.route("/master/history", methods=["GET"], strict_slashes=False)def get_master_history(): return jsonify(master_history)@app.route("/override/<action>", methods=["POST"], strict_slashes=False)@app.route("/overwrite/<action>", methods=["POST"], strict_slashes=False)def overwrite_signal(action):    global _signal_forced, latest_report    with _signal_lock:        if action == "on":            _signal_forced = True            if signal: signal.on()            heading = master_report.get("heading", 0.0) if isinstance(master_report, dict) else 0.0            dispatch_slave_robot(heading)            send_email_alert("MANUAL OVERWRITE FIRE DECLARED", 1.0)                        latest_report.update({                "alert": "MANUAL OVERWRITE: FIRE DECLARED",                "confidence": 1.0,                "heading": heading,                "timestamp": now_iso()            })            reports_history.append({"ts": now_iso(), "path": "/report", "data": dict(latest_report)})            logger.info("🚨 Manual overwrite activated, email triggered.")        elif action == "off":            _signal_forced = False            if signal: signal.off()            latest_report.pop("alert", None)    return jsonify({"status": f"forced_{action}"})@app.route("/extinguish", methods=["POST"], strict_slashes=False)def handle_extinguisher():    logger.info("💦 Extinguisher activated via Web UI!")    try:        requests.get(f"http://{SLAVE_ROBOT_IP}/dispatch?cmd=EXTINGUISH", timeout=2.0)        return jsonify({"status": "success", "message": "Extinguisher command dispatched"}), 200    except Exception as e:        logger.error("⚠️ Failed to reach Slave Robot for extinguisher.")        return jsonify({"status": "error", "message": "Slave robot unreachable"}), 500@app.route("/move/<direction>", methods=["POST"], strict_slashes=False)def handle_movement(direction):    valid_directions = ["forward", "backward", "left", "right", "stop"]    if direction in valid_directions:        logger.info(f"🕹️ Manual Command Logged: {direction.upper()}")        try: requests.get(f"http://{SLAVE_ROBOT_IP}/move?dir={direction}", timeout=1.0)        except Exception: pass        return jsonify({"status": "success", "direction": direction}), 200    return jsonify({"status": "error", "message": "Invalid direction"}), 400def cleanup():    try: camera.stop()    except: passif __name__ == "__main__":    try:        print("\n=======================================================")        print("🔥 FIREGUARDX PI SERVER ONLINE 🔥")        print("💻 ALL SYSTEMS GO. OPEN YOUR BROWSER TO PORT 5000!")        print("=======================================================\n")        app.run(host="0.0.0.0", port=5000, threaded=True)    finally: cleanup()
